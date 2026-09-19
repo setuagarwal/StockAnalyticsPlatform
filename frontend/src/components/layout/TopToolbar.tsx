@@ -188,13 +188,6 @@ export function TopToolbar({
         variant="outlined"
         size="small"
       >
-        Indicators
-      </Button>
-
-      <Button
-        variant="outlined"
-        size="small"
-      >
         Workspace
       </Button>
 
