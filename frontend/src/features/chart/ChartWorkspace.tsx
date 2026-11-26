@@ -84,6 +84,8 @@ export function ChartWorkspace({
   const [isLoading, setIsLoading] = useState(true);
   const [isIndicatorDrawerOpen, setIsIndicatorDrawerOpen] =
     useState(false);
+  const [drawingMode, setDrawingMode] =
+    useState<'TREND_LINE' | null>(null);
   const [indicators, setIndicators] =
     useState<IndicatorConfiguration[]>(INITIAL_INDICATORS);
 
@@ -584,6 +586,24 @@ export function ChartWorkspace({
                 Indicators
               </Button>
 
+              <Button
+                variant={
+                  drawingMode === 'TREND_LINE'
+                    ? 'contained'
+                    : 'outlined'
+                }
+                size="small"
+                onClick={() => {
+                  setDrawingMode((current) =>
+                    current === 'TREND_LINE'
+                      ? null
+                      : 'TREND_LINE'
+                  );
+                }}
+              >
+                Trend Line
+              </Button>
+
               <ButtonGroup
                 size="small"
                 aria-label="Historical timeframe"
@@ -687,6 +707,8 @@ export function ChartWorkspace({
             response={response}
             calculationResponse={calculationResponse}
             indicators={indicators}
+            symbol={symbol}
+			drawingMode={drawingMode}
           />
         </Box>
       </Paper>

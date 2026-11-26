@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Box } from '@mui/material';
 import {
   ColorType,
@@ -16,6 +16,7 @@ import { calculateRSI } from '../../indicators/services/rsi';
 import { calculateMACD } from '../../indicators/services/macd';
 import IndicatorLegend from '../../indicators/components/IndicatorLegend';
 import type { IndicatorConfiguration } from '../../indicators/types/indicator';
+import type { DrawingConfiguration } from '../../drawings/types/drawing';
 import type {
   HistoricalPriceResponse
 } from '../types/historicalPrice';
@@ -25,15 +26,29 @@ interface ChartCanvasProps {
   response: HistoricalPriceResponse | null;
   calculationResponse: HistoricalPriceResponse | null;
   indicators: IndicatorConfiguration[];
+  drawingMode: 'TREND_LINE' | null;
+  symbol: string;
 }
 
 export default function ChartCanvas({
   response,
   calculationResponse,
-  indicators
+  indicators,
+  drawingMode,
+  symbol
 }: ChartCanvasProps) {
   const priceChartContainerRef =
     useRef<HTMLDivElement | null>(null);
+
+  const [trendLineStartPoint, setTrendLineStartPoint] =
+    useState<{ time: string; price: number } | null>(null);
+
+  const trendLineStartPointRef =
+    useRef<{ time: string; price: number } | null>(null);
+
+  // Drawings remain in memory separately for each instrument.
+  const drawingsBySymbolRef =
+    useRef<Record<string, DrawingConfiguration[]>>({});
 
   const rsiChartContainerRef =
     useRef<HTMLDivElement | null>(null);
@@ -139,6 +154,19 @@ export default function ChartCanvas({
         color: string;
       } => item !== null
     );
+
+  useEffect(() => {
+    // Do not carry an unfinished line into a different instrument.
+    trendLineStartPointRef.current = null;
+    setTrendLineStartPoint(null);
+  }, [symbol]);
+
+  useEffect(() => {
+    if (drawingMode !== 'TREND_LINE') {
+      trendLineStartPointRef.current = null;
+      setTrendLineStartPoint(null);
+    }
+  }, [drawingMode]);
 
   const macdLegendItems = enabledMacdIndicators
     .flatMap((indicator) => {
@@ -262,6 +290,195 @@ export default function ChartCanvas({
       }));
 
     candlestickSeries.setData(candleData);
+
+    // Re-render completed drawings whenever the price chart is recreated.
+    (drawingsBySymbolRef.current[symbol] ?? [])
+      .filter(
+        (drawing) =>
+          drawing.type === 'TREND_LINE' &&
+          drawing.visible &&
+          drawing.startPoint.time !== drawing.endPoint.time
+      )
+      .forEach((drawing) => {
+        const orderedPoints = [
+          drawing.startPoint,
+          drawing.endPoint
+        ].sort((a, b) =>
+          a.time.localeCompare(b.time)
+        );
+
+        const trendLineSeries =
+          priceChart.addLineSeries({
+            color: '#f5f5f5',
+            lineWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: false
+          });
+
+        trendLineSeries.setData(
+          orderedPoints.map((point) => ({
+            time: point.time as Time,
+            value: point.price
+          }))
+        );
+      });
+
+    // Temporary series belongs only to this chart instance, never to saved drawings.
+    const previewSeries = priceChart.addLineSeries({
+      color: '#42a5f5',
+      lineWidth: 2,
+      lineStyle: 2,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      pointMarkersVisible: true,
+      pointMarkersRadius: 4,
+      autoscaleInfoProvider: () => null
+    });
+
+    const getDrawingPoint = (event: MouseEvent) => {
+      const bounds = priceContainer.getBoundingClientRect();
+      const x = event.clientX - bounds.left;
+      const y = event.clientY - bounds.top;
+      if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) {
+        return null;
+      }
+      const time = priceChart.timeScale().coordinateToTime(x);
+      const price = candlestickSeries.coordinateToPrice(y);
+      if (time === null || price === null || !Number.isFinite(price)) {
+        return null;
+      }
+      const date = typeof time === 'string'
+        ? time
+        : typeof time === 'number'
+          ? new Date(time * 1000).toISOString().slice(0, 10)
+          : `${time.year}-${String(time.month).padStart(2, '0')}-${String(time.day).padStart(2, '0')}`;
+      return { time: date, price };
+    };
+
+    const updatePreview = (endPoint: { time: string; price: number } | null) => {
+      const startPoint = trendLineStartPointRef.current;
+      if (!startPoint) {
+        previewSeries.setData([]);
+        return;
+      }
+      const points = endPoint && endPoint.time !== startPoint.time
+        ? [startPoint, endPoint].sort((a, b) => a.time.localeCompare(b.time))
+        : [startPoint];
+      previewSeries.setData(points.map((point) => ({
+        time: point.time as Time,
+        value: point.price
+      })));
+    };
+
+    const handlePriceChartMouseMove = (event: MouseEvent) => {
+      if (drawingMode === 'TREND_LINE' && trendLineStartPointRef.current) {
+        updatePreview(getDrawingPoint(event));
+      }
+    };
+
+    const handlePriceChartClick = (event: MouseEvent) => {
+      if (drawingMode !== 'TREND_LINE') {
+        return;
+      }
+
+      const point = getDrawingPoint(event);
+      if (!point) {
+        return;
+      }
+      const { time: date, price } = point;
+
+      if (trendLineStartPointRef.current === null) {
+        const firstAnchor = {
+          time: date,
+          price
+        };
+
+        trendLineStartPointRef.current = firstAnchor;
+        setTrendLineStartPoint(firstAnchor);
+        updatePreview(null);
+
+        console.log(
+          '[TrendLine] first anchor stored',
+          firstAnchor
+        );
+        return;
+      }
+
+      // A line series requires distinct time coordinates. Keep the first
+      // anchor active so the user can choose another candle.
+      if (trendLineStartPointRef.current.time === date) {
+        updatePreview(point);
+        return;
+      }
+
+      const completedDrawing: DrawingConfiguration = {
+        id: `trend-line-${Date.now()}`,
+        type: 'TREND_LINE',
+        visible: true,
+        startPoint: trendLineStartPointRef.current,
+        endPoint: {
+          time: date,
+          price
+        }
+      };
+
+      drawingsBySymbolRef.current[symbol] = [
+        ...(drawingsBySymbolRef.current[symbol] ?? []),
+        completedDrawing
+      ];
+
+      if (
+        completedDrawing.startPoint.time !==
+        completedDrawing.endPoint.time
+      ) {
+        const orderedPoints = [
+          completedDrawing.startPoint,
+          completedDrawing.endPoint
+        ].sort((a, b) =>
+          a.time.localeCompare(b.time)
+        );
+
+        const trendLineSeries =
+          priceChart.addLineSeries({
+            color: '#f5f5f5',
+            lineWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: false
+          });
+
+        trendLineSeries.setData(
+          orderedPoints.map((point) => ({
+            time: point.time as Time,
+            value: point.price
+          }))
+        );
+      }
+
+      trendLineStartPointRef.current = null;
+      setTrendLineStartPoint(null);
+      updatePreview(null);
+
+      console.log(
+        '[TrendLine] drawing created',
+        completedDrawing
+      );
+    };
+
+    const handleEscapeKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' ||
+          drawingMode !== 'TREND_LINE' ||
+          !trendLineStartPointRef.current) {
+        return;
+      }
+
+      trendLineStartPointRef.current = null;
+      setTrendLineStartPoint(null);
+      updatePreview(null);
+    };
+
+    priceContainer.addEventListener('click', handlePriceChartClick);
+    priceContainer.addEventListener('mousemove', handlePriceChartMouseMove);
+    window.addEventListener('keydown', handleEscapeKey);
 
     enabledSmaIndicators.forEach((indicator) => {
       const period =
@@ -685,6 +902,15 @@ export default function ChartCanvas({
     );
 
     return () => {
+      priceContainer.removeEventListener(
+        'click',
+        handlePriceChartClick
+      );
+      priceContainer.removeEventListener('mousemove', handlePriceChartMouseMove);
+      window.removeEventListener('keydown', handleEscapeKey);
+      // A chart rebuild cancels an unfinished preview.
+      trendLineStartPointRef.current = null;
+
       resizeObserver.disconnect();
 
       window.removeEventListener(
@@ -710,7 +936,7 @@ export default function ChartCanvas({
       rsiChartRef.current = null;
       macdChartRef.current = null;
     };
-  }, [response, calculationResponse, indicators]);
+  }, [response, calculationResponse, indicators, drawingMode, symbol]);
 
   return (
     <Box
@@ -736,7 +962,8 @@ export default function ChartCanvas({
                 ? '1 1 72%'
                 : '1 1 44%',
           minWidth: 0,
-          minHeight: 0
+          minHeight: 0,
+          cursor: drawingMode === 'TREND_LINE' ? 'crosshair' : 'default'
         }}
       />
 
