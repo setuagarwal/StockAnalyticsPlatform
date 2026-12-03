@@ -1,0 +1,99 @@
+name: Security assessment
+on:
+  push:
+    branches: [feature/f1-development-foundation]
+    paths: ['.github/workflows/security-assessment.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  assessment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare isolated configuration
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          find . -name .npmrc -type f -delete
+          echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/empty-npmrc" >> "$GITHUB_ENV"
+          echo "NPM_CONFIG_REGISTRY=https://registry.npmjs.org/" >> "$GITHUB_ENV"
+          touch "$RUNNER_TEMP/empty-npmrc"
+      - name: Secret scan (redacted summary only)
+        run: |
+          set +e
+          go install github.com/zricethezav/gitleaks/v8@v8.24.3 > "$RUNNER_TEMP/gitleaks-install.log" 2>&1
+          if [ $? -ne 0 ]; then echo "Scanner installation failed" > "$RUNNER_TEMP/reports/secrets-status.txt"; exit 1; fi
+          for mode in git dir; do
+            "$(go env GOPATH)/bin/gitleaks" "$mode" . --redact=100 --report-format json --report-path "$RUNNER_TEMP/secrets-$mode.json" --exit-code 10 > "$RUNNER_TEMP/secrets-$mode.log" 2>&1
+            rc=$?
+            echo "$mode exit=$rc" >> "$RUNNER_TEMP/reports/secrets-status.txt"
+            if [ -s "$RUNNER_TEMP/secrets-$mode.json" ]; then
+              jq '[.[] | {RuleID, StartLine, Commit}]' "$RUNNER_TEMP/secrets-$mode.json" > "$RUNNER_TEMP/reports/secrets-$mode.json"
+            fi
+          done
+        continue-on-error: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '21'
+      - name: Maven dependency inventory
+        working-directory: backend
+        run: mvn -B dependency:tree -DoutputFile="$RUNNER_TEMP/reports/maven-tree.txt"
+        continue-on-error: true
+      - name: Java vulnerability scan
+        working-directory: backend
+        run: |
+          mvn -B org.owasp:dependency-check-maven:12.1.0:check -Dformat=JSON -DoutputDirectory="$RUNNER_TEMP/reports" > "$RUNNER_TEMP/dependency-check.log" 2>&1
+          rc=$?
+          echo "dependency-check exit=$rc" > "$RUNNER_TEMP/reports/java-scan-status.txt"
+          exit "$rc"
+        continue-on-error: true
+      - name: Backend SBOM
+        working-directory: backend
+        run: mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputFormat=json -DoutputDirectory="$RUNNER_TEMP/reports" -DoutputName=backend-sbom
+        continue-on-error: true
+      - name: Backend baseline tests
+        working-directory: backend
+        run: |
+          mvn -B clean verify > "$RUNNER_TEMP/backend-build.log" 2>&1
+          rc=$?
+          echo "maven clean verify exit=$rc" > "$RUNNER_TEMP/reports/backend-build-status.txt"
+          if [ -d target/surefire-reports ]; then
+            python3 -c 'import glob,xml.etree.ElementTree as E,json; print(json.dumps([ {k:E.parse(p).getroot().get(k) for k in ("name","tests","failures","errors","skipped")} for p in glob.glob("target/surefire-reports/TEST-*.xml")],indent=2))' > "$RUNNER_TEMP/reports/backend-tests.json"
+          fi
+          exit "$rc"
+        continue-on-error: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.20.0'
+      - name: Frontend lockfile audit
+        working-directory: frontend
+        run: npm audit --package-lock-only --ignore-scripts --json > "$RUNNER_TEMP/reports/npm-audit.json"
+        continue-on-error: true
+      - name: Frontend SBOM
+        working-directory: frontend
+        run: npm sbom --package-lock-only --sbom-format cyclonedx > "$RUNNER_TEMP/reports/frontend-sbom.json"
+        continue-on-error: true
+      - name: Frontend baseline build
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund > "$RUNNER_TEMP/frontend-install.log" 2>&1
+          rc=$?
+          echo "npm ci exit=$rc" > "$RUNNER_TEMP/reports/frontend-build-status.txt"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          npm run build > "$RUNNER_TEMP/frontend-build.log" 2>&1
+          rc=$?
+          echo "npm run build exit=$rc" >> "$RUNNER_TEMP/reports/frontend-build-status.txt"
+          exit "$rc"
+        continue-on-error: true
+      - name: Upload assessment reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-assessment
+          path: ${{ runner.temp }}/reports/
+          retention-days: 7
