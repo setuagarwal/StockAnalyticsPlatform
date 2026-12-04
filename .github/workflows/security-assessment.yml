@@ -15,85 +15,122 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Prepare isolated configuration
-        run: |
-          mkdir -p "$RUNNER_TEMP/reports"
-          find . -name .npmrc -type f -delete
-          echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/empty-npmrc" >> "$GITHUB_ENV"
-          echo "NPM_CONFIG_REGISTRY=https://registry.npmjs.org/" >> "$GITHUB_ENV"
-          touch "$RUNNER_TEMP/empty-npmrc"
-      - name: Secret scan (redacted summary only)
+      - name: Initialize reports
+        run: mkdir -p "$RUNNER_TEMP/reports"
+      - name: Full source and history secret scan
         run: |
           set +e
           go install github.com/zricethezav/gitleaks/v8@v8.24.3 > "$RUNNER_TEMP/gitleaks-install.log" 2>&1
-          if [ $? -ne 0 ]; then echo "Scanner installation failed" > "$RUNNER_TEMP/reports/secrets-status.txt"; exit 1; fi
-          for mode in git dir; do
+          rc=$?
+          echo "install=$rc" > "$RUNNER_TEMP/reports/secrets-status.txt"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          for mode in dir git; do
             "$(go env GOPATH)/bin/gitleaks" "$mode" . --redact=100 --report-format json --report-path "$RUNNER_TEMP/secrets-$mode.json" --exit-code 10 > "$RUNNER_TEMP/secrets-$mode.log" 2>&1
             rc=$?
-            echo "$mode exit=$rc" >> "$RUNNER_TEMP/reports/secrets-status.txt"
+            echo "$mode=$rc" >> "$RUNNER_TEMP/reports/secrets-status.txt"
             if [ -s "$RUNNER_TEMP/secrets-$mode.json" ]; then
               jq '[.[] | {RuleID, StartLine, Commit}]' "$RUNNER_TEMP/secrets-$mode.json" > "$RUNNER_TEMP/reports/secrets-$mode.json"
             fi
           done
         continue-on-error: true
+      - name: Isolate npm configuration
+        run: |
+          find . -name .npmrc -type f -delete
+          touch "$RUNNER_TEMP/empty-npmrc"
+          echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/empty-npmrc" >> "$GITHUB_ENV"
+          echo "NPM_CONFIG_REGISTRY=https://registry.npmjs.org/" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: zulu
           java-version: '21'
-      - name: Maven dependency inventory
-        working-directory: backend
-        run: mvn -B dependency:tree -DoutputFile="$RUNNER_TEMP/reports/maven-tree.txt"
-        continue-on-error: true
-      - name: Java vulnerability scan
+      - name: Backend SBOM and dependency inventory
         working-directory: backend
         run: |
-          mvn -B org.owasp:dependency-check-maven:12.1.0:check -Dformat=JSON -DoutputDirectory="$RUNNER_TEMP/reports" > "$RUNNER_TEMP/dependency-check.log" 2>&1
+          set +e
+          mvn -B dependency:tree -DoutputFile="$RUNNER_TEMP/reports/maven-tree.txt"
+          echo "tree=$?" > "$RUNNER_TEMP/reports/inventory-status.txt"
+          mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputFormat=json -DoutputDirectory="$RUNNER_TEMP/reports" -DoutputName=backend-sbom
+          echo "sbom=$?" >> "$RUNNER_TEMP/reports/inventory-status.txt"
+      - name: OSV resolved Java dependency assessment
+        run: |
+          set +e
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.0.2 > "$RUNNER_TEMP/osv-install.log" 2>&1
           rc=$?
-          echo "dependency-check exit=$rc" > "$RUNNER_TEMP/reports/java-scan-status.txt"
+          echo "install=$rc" > "$RUNNER_TEMP/reports/osv-status.txt"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          "$(go env GOPATH)/bin/osv-scanner" scan source --sbom="$RUNNER_TEMP/reports/backend-sbom.json" --format=json > "$RUNNER_TEMP/reports/osv-java.json" 2>"$RUNNER_TEMP/osv-error.log"
+          rc=$?
+          echo "scan=$rc" >> "$RUNNER_TEMP/reports/osv-status.txt"
           exit "$rc"
         continue-on-error: true
-      - name: Backend SBOM
-        working-directory: backend
-        run: mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputFormat=json -DoutputDirectory="$RUNNER_TEMP/reports" -DoutputName=backend-sbom
-        continue-on-error: true
-      - name: Backend baseline tests
+      - name: OWASP secondary Java assessment
         working-directory: backend
         run: |
-          mvn -B clean verify > "$RUNNER_TEMP/backend-build.log" 2>&1
+          set +e
+          timeout 15m mvn -B org.owasp:dependency-check-maven:12.1.0:check -Dformat=JSON -DoutputDirectory="$RUNNER_TEMP/reports" > "$RUNNER_TEMP/owasp.log" 2>&1
           rc=$?
-          echo "maven clean verify exit=$rc" > "$RUNNER_TEMP/reports/backend-build-status.txt"
-          if [ -d target/surefire-reports ]; then
-            python3 -c 'import glob,xml.etree.ElementTree as E,json; print(json.dumps([ {k:E.parse(p).getroot().get(k) for k in ("name","tests","failures","errors","skipped")} for p in glob.glob("target/surefire-reports/TEST-*.xml")],indent=2))' > "$RUNNER_TEMP/reports/backend-tests.json"
-          fi
+          echo "scan=$rc" > "$RUNNER_TEMP/reports/java-scan-status.txt"
+          python3 -c 'import os,re; s=open(os.environ["RUNNER_TEMP"]+"/owasp.log").read(); print("\n".join(k for k,p in {"rate-limit":"429|403","timeout":"timed out|timeout","database-update":"UpdateException|NvdApiException","build-failure":"BUILD FAILURE"}.items() if re.search(p,s,re.I)))' >> "$RUNNER_TEMP/reports/java-scan-status.txt"
+          exit "$rc"
+        continue-on-error: true
+      - name: Backend tests and coverage
+        working-directory: backend
+        run: |
+          set +e
+          mvn -B clean org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report > "$RUNNER_TEMP/coverage.log" 2>&1
+          rc=$?
+          echo "coverage=$rc" > "$RUNNER_TEMP/reports/coverage-status.txt"
+          if [ -f target/site/jacoco/jacoco.xml ]; then cp target/site/jacoco/jacoco.xml "$RUNNER_TEMP/reports/"; fi
+          python3 -c 'import glob,xml.etree.ElementTree as E,json; print(json.dumps([{k:E.parse(p).getroot().get(k) for k in ("name","tests","failures","errors","skipped")} for p in glob.glob("target/surefire-reports/TEST-*.xml")]))' > "$RUNNER_TEMP/reports/backend-tests.json"
+          exit "$rc"
+        continue-on-error: true
+      - name: Java static security analysis
+        working-directory: backend
+        run: |
+          set +e
+          mvn -B com.github.spotbugs:spotbugs-maven-plugin:4.9.3.0:spotbugs -Dspotbugs.includeTests=false -Dspotbugs.pluginList=com.h3xstream.findsecbugs:findsecbugs-plugin:1.13.0 > "$RUNNER_TEMP/spotbugs.log" 2>&1
+          rc=$?
+          echo "scan=$rc" > "$RUNNER_TEMP/reports/spotbugs-status.txt"
+          if [ -f target/spotbugsXml.xml ]; then cp target/spotbugsXml.xml "$RUNNER_TEMP/reports/"; fi
           exit "$rc"
         continue-on-error: true
       - uses: actions/setup-node@v4
         with:
           node-version: '20.20.0'
-      - name: Frontend lockfile audit
-        working-directory: frontend
-        run: npm audit --package-lock-only --ignore-scripts --json > "$RUNNER_TEMP/reports/npm-audit.json"
+      - name: Frontend static security analysis
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/lint"
+          cd "$RUNNER_TEMP/lint"
+          npm install --ignore-scripts --no-audit --no-fund eslint@9.39.1 eslint-plugin-security@3.0.1 @typescript-eslint/parser@8.48.0 > "$RUNNER_TEMP/lint-install.log" 2>&1
+          rc=$?
+          echo "install=$rc" > "$RUNNER_TEMP/reports/frontend-static-status.txt"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          cat > eslint.config.mjs <<'EOF'
+          import security from 'eslint-plugin-security';
+          import parser from '@typescript-eslint/parser';
+          export default [{files:['**/*.{ts,tsx,js,jsx}'],languageOptions:{parser,parserOptions:{ecmaFeatures:{jsx:true}}},plugins:{security},rules:security.configs.recommended.rules}];
+          EOF
+          cp -R "$GITHUB_WORKSPACE/frontend/src" ./src
+          ./node_modules/.bin/eslint src --format json --output-file "$RUNNER_TEMP/lint-raw.json" > "$RUNNER_TEMP/lint.log" 2>&1
+          rc=$?
+          echo "scan=$rc" >> "$RUNNER_TEMP/reports/frontend-static-status.txt"
+          if [ -f "$RUNNER_TEMP/lint-raw.json" ]; then jq '[.[] | {filePath, messages:[.messages[] | {ruleId,severity,line,column}]}]' "$RUNNER_TEMP/lint-raw.json" > "$RUNNER_TEMP/reports/frontend-static.json"; fi
+          exit "$rc"
         continue-on-error: true
-      - name: Frontend SBOM
-        working-directory: frontend
-        run: npm sbom --package-lock-only --sbom-format cyclonedx > "$RUNNER_TEMP/reports/frontend-sbom.json"
-        continue-on-error: true
-      - name: Frontend baseline build
+      - name: Frontend license inventory
         working-directory: frontend
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund > "$RUNNER_TEMP/frontend-install.log" 2>&1
+          set +e
+          npm sbom --package-lock-only --sbom-format cyclonedx > "$RUNNER_TEMP/reports/frontend-sbom.json"
           rc=$?
-          echo "npm ci exit=$rc" > "$RUNNER_TEMP/reports/frontend-build-status.txt"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          npm run build > "$RUNNER_TEMP/frontend-build.log" 2>&1
-          rc=$?
-          echo "npm run build exit=$rc" >> "$RUNNER_TEMP/reports/frontend-build-status.txt"
+          echo "sbom=$rc" > "$RUNNER_TEMP/reports/frontend-inventory-status.txt"
           exit "$rc"
         continue-on-error: true
       - name: Upload assessment reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: security-assessment
+          name: security-assessment-round-2
           path: ${{ runner.temp }}/reports/
           retention-days: 7
