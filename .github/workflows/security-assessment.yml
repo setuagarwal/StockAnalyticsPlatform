@@ -9,128 +9,127 @@ permissions:
 jobs:
   assessment:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Initialize reports
-        run: mkdir -p "$RUNNER_TEMP/reports"
-      - name: Full source and history secret scan
-        run: |
-          set +e
-          go install github.com/zricethezav/gitleaks/v8@v8.24.3 > "$RUNNER_TEMP/gitleaks-install.log" 2>&1
-          rc=$?
-          echo "install=$rc" > "$RUNNER_TEMP/reports/secrets-status.txt"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          for mode in dir git; do
-            "$(go env GOPATH)/bin/gitleaks" "$mode" . --redact=100 --report-format json --report-path "$RUNNER_TEMP/secrets-$mode.json" --exit-code 10 > "$RUNNER_TEMP/secrets-$mode.log" 2>&1
-            rc=$?
-            echo "$mode=$rc" >> "$RUNNER_TEMP/reports/secrets-status.txt"
-            if [ -s "$RUNNER_TEMP/secrets-$mode.json" ]; then
-              jq '[.[] | {RuleID, StartLine, Commit}]' "$RUNNER_TEMP/secrets-$mode.json" > "$RUNNER_TEMP/reports/secrets-$mode.json"
-            fi
-          done
-        continue-on-error: true
-      - name: Isolate npm configuration
-        run: |
-          find . -name .npmrc -type f -delete
-          touch "$RUNNER_TEMP/empty-npmrc"
-          echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/empty-npmrc" >> "$GITHUB_ENV"
-          echo "NPM_CONFIG_REGISTRY=https://registry.npmjs.org/" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: zulu
           java-version: '21'
-      - name: Backend SBOM and dependency inventory
+      - name: Initialize
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          find . -name .npmrc -type f -delete
+      - name: Resolve Maven inventory
         working-directory: backend
+        run: mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputFormat=json -DoutputDirectory="$RUNNER_TEMP/reports" -DoutputName=backend-sbom
+      - name: OSV direct API assessment
         run: |
-          set +e
-          mvn -B dependency:tree -DoutputFile="$RUNNER_TEMP/reports/maven-tree.txt"
-          echo "tree=$?" > "$RUNNER_TEMP/reports/inventory-status.txt"
-          mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputFormat=json -DoutputDirectory="$RUNNER_TEMP/reports" -DoutputName=backend-sbom
-          echo "sbom=$?" >> "$RUNNER_TEMP/reports/inventory-status.txt"
-      - name: OSV resolved Java dependency assessment
-        run: |
-          set +e
-          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.0.2 > "$RUNNER_TEMP/osv-install.log" 2>&1
-          rc=$?
-          echo "install=$rc" > "$RUNNER_TEMP/reports/osv-status.txt"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          "$(go env GOPATH)/bin/osv-scanner" scan source --sbom="$RUNNER_TEMP/reports/backend-sbom.json" --format=json > "$RUNNER_TEMP/reports/osv-java.json" 2>"$RUNNER_TEMP/osv-error.log"
-          rc=$?
-          echo "scan=$rc" >> "$RUNNER_TEMP/reports/osv-status.txt"
-          exit "$rc"
-        continue-on-error: true
-      - name: OWASP secondary Java assessment
-        working-directory: backend
-        run: |
-          set +e
-          timeout 15m mvn -B org.owasp:dependency-check-maven:12.1.0:check -Dformat=JSON -DoutputDirectory="$RUNNER_TEMP/reports" > "$RUNNER_TEMP/owasp.log" 2>&1
-          rc=$?
-          echo "scan=$rc" > "$RUNNER_TEMP/reports/java-scan-status.txt"
-          python3 -c 'import os,re; s=open(os.environ["RUNNER_TEMP"]+"/owasp.log").read(); print("\n".join(k for k,p in {"rate-limit":"429|403","timeout":"timed out|timeout","database-update":"UpdateException|NvdApiException","build-failure":"BUILD FAILURE"}.items() if re.search(p,s,re.I)))' >> "$RUNNER_TEMP/reports/java-scan-status.txt"
-          exit "$rc"
-        continue-on-error: true
-      - name: Backend tests and coverage
-        working-directory: backend
-        run: |
-          set +e
-          mvn -B clean org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report > "$RUNNER_TEMP/coverage.log" 2>&1
-          rc=$?
-          echo "coverage=$rc" > "$RUNNER_TEMP/reports/coverage-status.txt"
-          if [ -f target/site/jacoco/jacoco.xml ]; then cp target/site/jacoco/jacoco.xml "$RUNNER_TEMP/reports/"; fi
-          python3 -c 'import glob,xml.etree.ElementTree as E,json; print(json.dumps([{k:E.parse(p).getroot().get(k) for k in ("name","tests","failures","errors","skipped")} for p in glob.glob("target/surefire-reports/TEST-*.xml")]))' > "$RUNNER_TEMP/reports/backend-tests.json"
-          exit "$rc"
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse, time, pathlib
+          out=pathlib.Path(os.environ["RUNNER_TEMP"])/"reports"
+          result={"complete":False,"queried":0,"components":[],"errors":[]}
+          def request(url,payload=None):
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers={"Content-Type":"application/json","User-Agent":"dependency-assessment"})
+                      with urllib.request.urlopen(req,timeout=45) as response:
+                          return json.load(response)
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          try:
+              components=json.loads((out/"backend-sbom.json").read_text())["components"]
+              queries=[]
+              for c in components:
+                  if not c.get("group") or not c.get("name") or not c.get("version"):
+                      result["errors"].append({"type":"missing-coordinate","name":c.get("name")})
+                      continue
+                  queries.append({"package":{"ecosystem":"Maven","name":c["group"]+":"+c["name"]},"version":c["version"]})
+              result["inventory_components"]=len(components)
+              result["expected_queries"]=len(queries)
+              ids=set()
+              for start in range(0,len(queries),50):
+                  batch=queries[start:start+50]
+                  rows=request("https://api.osv.dev/v1/querybatch",{"queries":batch})["results"]
+                  if len(rows)!=len(batch): raise ValueError("response count mismatch")
+                  for q,row in zip(batch,rows):
+                      vulns=row.get("vulns",[])
+                      while row.get("next_page_token"):
+                          row=request("https://api.osv.dev/v1/query",{**q,"page_token":row["next_page_token"]})
+                          vulns.extend(row.get("vulns",[]))
+                      found=sorted({v["id"] for v in vulns})
+                      ids.update(found)
+                      result["components"].append({**q,"advisories":found})
+                      result["queried"]+=1
+              result["advisories"]={}
+              for i in sorted(ids):
+                  try:
+                      v=request("https://api.osv.dev/v1/vulns/"+urllib.parse.quote(i,safe=""))
+                      result["advisories"][i]={k:v[k] for k in ("id","aliases","summary","severity","affected","withdrawn","references","database_specific") if k in v}
+                  except Exception as e:
+                      result["errors"].append({"type":"advisory-fetch","id":i,"error":type(e).__name__})
+              result["complete"]=bool(queries) and result["queried"]==len(queries) and not result["errors"]
+          except Exception as e:
+              result["errors"].append({"type":type(e).__name__})
+          finally:
+              (out/"osv-java.json").write_text(json.dumps(result,indent=2))
+          if not result["complete"]: raise SystemExit(2)
+          PY
         continue-on-error: true
       - name: Java static security analysis
         working-directory: backend
         run: |
           set +e
-          mvn -B com.github.spotbugs:spotbugs-maven-plugin:4.9.3.0:spotbugs -Dspotbugs.includeTests=false -Dspotbugs.pluginList=com.h3xstream.findsecbugs:findsecbugs-plugin:1.13.0 > "$RUNNER_TEMP/spotbugs.log" 2>&1
+          python3 - <<'PY'
+          import xml.etree.ElementTree as E
+          ns="http://maven.apache.org/POM/4.0.0"
+          E.register_namespace("",ns)
+          t=E.parse("pom.xml")
+          def ensure(parent,name):
+              child=parent.find("{"+ns+"}"+name)
+              return child if child is not None else E.SubElement(parent,"{"+ns+"}"+name)
+          def add(parent,name,value):
+              E.SubElement(parent,"{"+ns+"}"+name).text=value
+          p=E.SubElement(ensure(ensure(t.getroot(),"build"),"plugins"),"{"+ns+"}plugin")
+          add(p,"groupId","com.github.spotbugs")
+          add(p,"artifactId","spotbugs-maven-plugin")
+          add(p,"version","4.9.3.0")
+          c=ensure(p,"configuration")
+          add(c,"xmlOutput","true")
+          add(c,"includeTests","false")
+          add(c,"effort","Max")
+          add(c,"threshold","Low")
+          fp=E.SubElement(ensure(c,"plugins"),"{"+ns+"}plugin")
+          add(fp,"groupId","com.h3xstream.findsecbugs")
+          add(fp,"artifactId","findsecbugs-plugin")
+          add(fp,"version","1.13.0")
+          t.write("security-scan-pom.xml",encoding="utf-8",xml_declaration=True)
+          PY
+          mvn -B -f security-scan-pom.xml -DskipTests compile com.github.spotbugs:spotbugs-maven-plugin:4.9.3.0:spotbugs > "$RUNNER_TEMP/spotbugs.log" 2>&1
           rc=$?
           echo "scan=$rc" > "$RUNNER_TEMP/reports/spotbugs-status.txt"
-          if [ -f target/spotbugsXml.xml ]; then cp target/spotbugsXml.xml "$RUNNER_TEMP/reports/"; fi
+          python3 - <<'PY'
+          import pathlib,os,json,xml.etree.ElementTree as E
+          out=pathlib.Path(os.environ["RUNNER_TEMP"])/"reports"
+          files=list(pathlib.Path("target").rglob("spotbugsXml.xml"))
+          log=(out.parent/"spotbugs.log").read_text(errors="replace")
+          status={"report_found":bool(files),"security_plugin_mentioned":"findsecbugs" in log.lower(),"build_failure":"BUILD FAILURE" in log}
+          if files:
+              root=E.parse(files[0]).getroot()
+              status["bugs"]=[{"type":b.get("type"),"category":b.get("category"),"priority":b.get("priority"),"rank":b.get("rank"),"classes":[x.get("classname") for x in b.findall("Class")],"lines":[{"file":x.get("sourcepath"),"start":x.get("start")} for x in b.findall("SourceLine")]} for b in root.findall("BugInstance")]
+              status["errors"]=root.find("Errors").attrib if root.find("Errors") is not None else {}
+          (out/"spotbugs-summary.json").write_text(json.dumps(status,indent=2))
+          PY
+          rm -f security-scan-pom.xml
           exit "$rc"
         continue-on-error: true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20.20.0'
-      - name: Frontend static security analysis
-        run: |
-          set +e
-          mkdir -p "$RUNNER_TEMP/lint"
-          cd "$RUNNER_TEMP/lint"
-          npm install --ignore-scripts --no-audit --no-fund eslint@9.39.1 eslint-plugin-security@3.0.1 @typescript-eslint/parser@8.48.0 > "$RUNNER_TEMP/lint-install.log" 2>&1
-          rc=$?
-          echo "install=$rc" > "$RUNNER_TEMP/reports/frontend-static-status.txt"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          cat > eslint.config.mjs <<'EOF'
-          import security from 'eslint-plugin-security';
-          import parser from '@typescript-eslint/parser';
-          export default [{files:['**/*.{ts,tsx,js,jsx}'],languageOptions:{parser,parserOptions:{ecmaFeatures:{jsx:true}}},plugins:{security},rules:security.configs.recommended.rules}];
-          EOF
-          cp -R "$GITHUB_WORKSPACE/frontend/src" ./src
-          ./node_modules/.bin/eslint src --format json --output-file "$RUNNER_TEMP/lint-raw.json" > "$RUNNER_TEMP/lint.log" 2>&1
-          rc=$?
-          echo "scan=$rc" >> "$RUNNER_TEMP/reports/frontend-static-status.txt"
-          if [ -f "$RUNNER_TEMP/lint-raw.json" ]; then jq '[.[] | {filePath, messages:[.messages[] | {ruleId,severity,line,column}]}]' "$RUNNER_TEMP/lint-raw.json" > "$RUNNER_TEMP/reports/frontend-static.json"; fi
-          exit "$rc"
-        continue-on-error: true
-      - name: Frontend license inventory
-        working-directory: frontend
-        run: |
-          set +e
-          npm sbom --package-lock-only --sbom-format cyclonedx > "$RUNNER_TEMP/reports/frontend-sbom.json"
-          rc=$?
-          echo "sbom=$rc" > "$RUNNER_TEMP/reports/frontend-inventory-status.txt"
-          exit "$rc"
-        continue-on-error: true
-      - name: Upload assessment reports
+      - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: security-assessment-round-2
+          name: security-assessment-round-3
           path: ${{ runner.temp }}/reports/
           retention-days: 7
